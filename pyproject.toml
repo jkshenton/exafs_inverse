@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "exafs-inverse"
+version = "0.1.0"
+description = "Differentiable JAX EXAFS forward model and inverse design prototype (not ready for real use)"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Kane Shenton" }]
+classifiers = ["Development Status :: 2 - Pre-Alpha"]
+requires-python = ">=3.11"
+dependencies = [
+    "jax",
+    "equinox",
+    "optax",
+    "h5py",
+    "ase",
+    "numpy",
+    "scipy",
+    "pyyaml",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["exafs_inverse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

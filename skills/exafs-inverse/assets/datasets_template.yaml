@@ -1,0 +1,31 @@
+# Dataset configuration for exafs_inverse.data.load_sources_from_yaml.
+#
+# Each entry in `datasets` becomes one DatasetSourceConfig. Paths may be
+# absolute or relative to the working directory used for training.
+#
+# Fields:
+#   results_h5    Path to the FEFF8 pipeline output (HDF5). Must contain
+#                 site_results/{k_grid, chi, frame_index, site_index, success}.
+#   extxyz        Path to the MD trajectory (extxyz) the spectra were computed on.
+#   frame_slice   ASE-style index string selecting frames from the extxyz,
+#                 e.g. "0:200:2" (every second frame up to 200).
+#   site_to_atom  List mapping each site_index in results.h5 to an atom index
+#                 in the extxyz frame (the absorber). Length = number of sites.
+#   temperature_K Optional metadata (in kelvin) for multi-T bookkeeping and
+#                 evaluation (not fed as a GNN input). Use null if unknown.
+
+datasets:
+  # Primary dataset (single temperature).
+  - results_h5: data/{{MATERIAL}}/pipeline_output/results.h5
+    extxyz: data/{{MATERIAL}}/{{TRAJECTORY_FILE}}.extxyz
+    frame_slice: "0:200:2"
+    site_to_atom: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    temperature_K: 300.0
+
+  # Second temperature for multi-T training. Uncomment and fill in, then
+  # train with the same command; records from all entries are pooled.
+  # - results_h5: data/{{MATERIAL}}/pipeline_output_{{T2_K}}K/results.h5
+  #   extxyz: data/{{MATERIAL}}/{{TRAJECTORY_FILE_T2}}.extxyz
+  #   frame_slice: "0:200:2"
+  #   site_to_atom: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  #   temperature_K: {{T2_K}}.0
