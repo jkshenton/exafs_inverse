@@ -5,7 +5,7 @@
 ## Run & Environment
 
 - **Runner**: Use `uv run` for all commands (`uv run pytest`, `uv run python -m exafs_inverse.train --help`, `uv run python -m exafs_inverse.inverse --help`). Consult `--help` and `pyproject.toml` for current flags and dependencies.
-- **Hardware**: Run JAX on **CPU**. Keep `jax-metal` uninstalled—it lacks `eigh`, complex `rfft`, and `float64`.
+- **Hardware**: JAX auto-selects its backend; the library never hard-codes a device. On Apple Silicon run on **CPU** and keep `jax-metal` uninstalled—it lacks `eigh`, complex `rfft`, and `float64`. On NVIDIA machines install the CUDA extra (`uv sync --extra cuda12`, or `cuda13` to match the driver; the two conflict) and run with `uv run --extra cuda12 ...`. The extra keeps `jax` and `jax-cuda*-plugin` at the same version; a mismatch fails with `Unexpected option name passed to PJRT_Client_Create`. Set `JAX_PLATFORMS=cuda` to fail loudly instead of silently falling back to CPU, and `JAX_PLATFORMS=cpu` to force CPU. `float64` (`--x64`) is slow on consumer GPUs.
 - **Precision (`x64`)**: Enable `jax.enable_x64(True)` (or CLI `--x64`) for inverse optimization, FFT comparisons, and finite-difference gradient checks. Float32 checkpoints load directly under `x64`.
 - **Tests**: Tests that need external MD/FEFF data read it from the `EXAFS_TEST_DATA_DIR` environment variable and silently skip when it is unset or missing; synthetic tests always run.
 

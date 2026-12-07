@@ -23,6 +23,13 @@ dependencies = [
     "pyyaml",
 ]
 
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]"]
+cuda13 = ["jax[cuda13]"]
+
+[tool.uv]
+conflicts = [[{ extra = "cuda12" }, { extra = "cuda13" }]]
+
 [dependency-groups]
 dev = ["pytest", "ruff"]
 
