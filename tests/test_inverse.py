@@ -569,3 +569,188 @@ def test_signed_transverse_breaks_central_spring_msrd_ratio_ceiling(k_grid, harm
     assert abs(res["a"] - A_TRUE) < 0.01
     assert res["rfactor_opt"] < 0.01
     assert "c3_1" in res["fitted_shell_stats"]
+
+
+# ---------------------------------------------------------------------------
+# Priors, diagnostics and config guards
+# ---------------------------------------------------------------------------
+
+
+def test_inverse_config_guards_and_warnings():
+    with pytest.warns(UserWarning, match="enforce_k2_le_k1 has no effect"):
+        InverseConfig(allow_negative_k2=True, enforce_k2_le_k1=True)
+    with pytest.warns(UserWarning, match="strongly degenerate"):
+        InverseConfig(allow_negative_k2=True, fit_transverse=True)
+    with pytest.warns(UserWarning, match="qmc with n_samples=128"):
+        InverseConfig(qmc=True, n_samples=128)
+    with pytest.raises(ValueError, match="sigma must be positive"):
+        InverseConfig(s02_prior=(0.9, 0.0))
+    cfg = InverseConfig(s02_prior=[0.9, 0.1], g3_prior=[0, 0.3])
+    assert cfg.s02_prior == (0.9, 0.1) and cfg.g3_prior == (0.0, 0.3)
+    assert cfg.n_samples == 256 and cfg.n_eval_samples == 1024 and cfg.whitened_crn
+
+
+def test_prior_penalty_only_for_fitted_parameters():
+    from exafs_inverse.inverse import _HarmonicParams, _prior_penalty, _prior_sigmas
+
+    cfg = InverseConfig(
+        s02_prior=(0.8, 0.1), g3_prior=(0.0, 0.25), prior_scale=0.01, fit_anharmonic=True
+    )
+    p = {"s02": 0.9, "anharmonic_g3": 0.5}
+    free = _HarmonicParams(cfg, 3.6, 2.0, 0.3, True, 0.9, 0.0)
+    expected = 0.01 * (((0.9 - 0.8) / 0.1) ** 2 + (0.5 / 0.25) ** 2)
+    assert float(_prior_penalty(p, cfg, free)) == pytest.approx(expected)
+    assert _prior_sigmas(cfg, free) == {"s02": 0.1, "anharmonic_g3": 0.25}
+
+    fixed = _HarmonicParams(cfg, 3.6, 2.0, 0.3, False, 0.9, 0.0)  # S0^2 not fitted
+    assert float(_prior_penalty(p, cfg, fixed)) == pytest.approx(0.01 * (0.5 / 0.25) ** 2)
+    assert _prior_sigmas(cfg, fixed) == {"anharmonic_g3": 0.25}
+
+    plain = InverseConfig()
+    assert float(_prior_penalty(p, plain, free)) == 0.0
+
+
+def test_s02_prior_pulls_fit_and_rfactor_opt_excludes_penalty(k_grid, harmonic_topo):
+    fwd = _make_forward(k_grid)
+    kw = dict(
+        n_samples=32, n_eval_samples=128, optimizer="lbfgs", num_steps=80,
+        window=FFTWindowConfig(rmax=4.8),
+    )
+    cfg0 = InverseConfig(**kw)
+    chi_target = _harmonic_target(fwd, harmonic_topo, k_grid, cfg0, 0.80, 1.0)
+    fit_kw = dict(init_a=3.66, init_k1=3.0, init_k2=0.5, fit_nuisance=True, init_s02=0.9)
+    free = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=cfg0, **fit_kw)
+    prior_cfg = InverseConfig(s02_prior=(1.0, 0.02), prior_scale=0.05, **kw)
+    pulled = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=prior_cfg, **fit_kw)
+
+    assert abs(free["s02"] - 0.80) < 0.06
+    assert pulled["s02"] > free["s02"] + 0.05  # moves toward the prior mean 1.0
+    assert pulled["priors"]["s02"] == (1.0, 0.02)
+    assert "priors" not in free
+    # objective_opt carries the penalty, rfactor_opt is the plain R-factor
+    penalty = 0.05 * ((pulled["s02"] - 1.0) / 0.02) ** 2
+    assert penalty > 0.0
+    assert pulled["objective_opt"] - pulled["rfactor_opt"] == pytest.approx(penalty, abs=1e-7)
+    assert free["objective_opt"] == pytest.approx(free["rfactor_opt"], rel=1e-6)
+    assert "diagnostics" in free  # light diagnostics are computed without compute_uq
+
+
+def test_uq_prior_sigma_tightens_collinear_parameter():
+    from exafs_inverse.inverse import compute_parameter_uncertainties
+
+    x = jnp.linspace(0.0, 1.0, 40)
+
+    def resid(p):  # p[0], p[1] almost collinear
+        return p[0] * x + p[1] * (x + 0.01 * x**2) - 1.0
+
+    p0 = np.array([0.5, 0.5])
+    base = compute_parameter_uncertainties(resid, p0, ["a", "b"], 20.0, 1e-2)
+    pri = compute_parameter_uncertainties(
+        resid, p0, ["a", "b"], 20.0, 1e-2, prior_sigma={"b": 0.1}
+    )
+    assert pri["param_stderr"][1] < base["param_stderr"][1]
+    assert base["cond_number"] > 1e3 and np.isfinite(pri["cond_number"])
+
+
+def test_fit_diagnostics_new_warnings():
+    from exafs_inverse.inverse import check_fit_diagnostics
+
+    msgs = check_fit_diagnostics(
+        ["a", "k1", "k2"], [3.6, 2.0, 0.3], msrds={1: 0.008, 2: 0.019},
+        cond_number=1e6, window_rmax=3.0, k2_free=True, rfactor_opt=0.001, rfactor_eval=0.004,
+    )
+    text = "\n".join(msgs)
+    assert "sigma2_2 / sigma2_1" in text
+    assert "k2 is free on a first-shell window" in text
+    assert "ill-conditioned" in text
+    assert "possible CRN overfitting" in text and "increase n_samples" in text
+    ok = check_fit_diagnostics(
+        ["a", "k1", "k2"], [3.6, 2.0, 0.3], msrds={1: 0.008, 2: 0.011},
+        cond_number=10.0, window_rmax=4.8, k2_free=True,
+    )
+    assert ok == []
+    # k2 free on a 1st-shell window is only flagged for rmax <= 3.2
+    assert not any("first-shell" in m for m in check_fit_diagnostics(
+        ["k2"], [0.3], window_rmax=4.8, k2_free=True))
+
+
+def test_fix_k1_perp_ratio_and_msrd_uncertainty(k_grid, harmonic_topo):
+    fwd = _make_forward(k_grid)
+    cfg = InverseConfig(
+        n_samples=32, n_eval_samples=64, optimizer="lbfgs", num_steps=40, compute_uq=True,
+        fit_transverse=True, fix_k2_ratio=0.1, fix_k1_perp_ratio=-0.08,
+        window=FFTWindowConfig(rmax=3.0),
+    )
+    chi_target = _harmonic_target(fwd, harmonic_topo, k_grid, cfg)
+    res = optimize_harmonic(
+        fwd, chi_target, k_grid, harmonic_topo, init_a=3.65, init_k1=2.0, init_k2=0.3,
+        fit_nuisance=True, init_s02=0.95, cfg=cfg,
+    )
+    assert res["k1_perp_fixed_ratio"] == pytest.approx(-0.08)
+    assert res["k1_perp"] == pytest.approx(-0.08 * res["k1"], rel=1e-6)
+    uq = res["uq"]
+    assert uq["param_names"] == ["a", "k1", "s02", "de0"]  # k2 and k1_perp both fixed
+    assert set(uq["msrd_stderr"]) == {1, 2} and set(uq["msrd_rel_stderr"]) == {1, 2}
+    assert all(v > 0 for v in uq["msrd_stderr"].values())
+    assert np.isfinite(uq["cond_number"])
+    assert res["diagnostics"] == uq["diagnostics"]
+
+
+def test_carry_over_springs_keeps_negative_k2_and_k1_perp():
+    from exafs_inverse.inverse import _carry_over_springs
+
+    ext = {"k1": 2.0, "k2": -0.3, "k1_perp": -0.2}
+    plain = _carry_over_springs(InverseConfig(), ext)
+    assert plain == {"fix_k2_ratio": 0.01}  # negative k2 / k1 clipped without allow_negative_k2
+
+    signed = _carry_over_springs(InverseConfig(allow_negative_k2=True, fit_transverse=True), ext)
+    assert signed["fix_k2_ratio"] == pytest.approx(-0.15)
+    assert signed["fix_k1_perp_ratio"] == pytest.approx(-0.1)
+    # not carried over when k1_perp was not fitted, or the user already fixed it
+    assert "fix_k1_perp_ratio" not in _carry_over_springs(InverseConfig(allow_negative_k2=True), ext)
+    pre = InverseConfig(fit_transverse=True, fix_k1_perp_ratio=-0.05)
+    assert "fix_k1_perp_ratio" not in _carry_over_springs(pre, ext)
+
+
+def test_warn_window_vs_data_range():
+    from exafs_inverse.inverse import _warn_window_vs_data
+
+    w = FFTWindowConfig(kmax=18.0, dk=4.0)  # taper reaches k = 20
+    with pytest.warns(UserWarning, match="zero-padded"):
+        _warn_window_vs_data(w, 19.13)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_window_vs_data(w, 20.0)
+
+
+@pytest.mark.parametrize("qmc", [False, True])
+def test_resample_each_step_uses_whitened_bank(k_grid, einstein_topo, monkeypatch, qmc):
+    import exafs_inverse.inverse as inv
+
+    calls = []
+    real = inv.make_whitened_eps_bank
+
+    def spy(n_samples, n_atoms, seed=0, dtype=None, qmc=False):
+        calls.append(seed)
+        return real(n_samples, n_atoms, seed, dtype=dtype, qmc=qmc)
+
+    monkeypatch.setattr(inv, "make_whitened_eps_bank", spy)
+    fwd = _make_forward(k_grid)
+    cfg = InverseConfig(
+        n_samples=8, n_eval_samples=16, resample_each_step=True, optimizer="adam",
+        num_steps=4, lr=5e-2, whitened_crn=True, qmc=qmc,
+    )
+    chi_target = _chi_from(
+        fwd,
+        sample_einstein_clusters(
+            3.61, 0.1, make_eps_bank(einstein_topo, 8, 0), einstein_topo
+        ),
+        einstein_topo, k_grid,
+    )
+    res = optimize_einstein(fwd, chi_target, k_grid, einstein_topo, cfg=cfg)
+    assert np.isfinite(res["rfactor_eval"])
+    # two fixed banks (opt + eval) plus one fresh whitened bank per step, each with a new seed
+    assert len(calls) == 2 + cfg.num_steps
+    assert len(set(calls[2:])) == cfg.num_steps

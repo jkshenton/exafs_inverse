@@ -128,8 +128,18 @@ class FFTWindowConfig:
 
 @dataclass
 class InverseConfig:
-    n_samples: int = 64
-    n_eval_samples: int = 512
+    """Settings shared by all inverse fits.
+
+    ``s02_prior`` / ``g3_prior`` are optional Gaussian priors ``(mean, sigma)`` on ``S0^2`` (only
+    when it is fitted) and the anharmonic ``g3`` (only under ``fit_anharmonic``). A deviation of
+    one sigma adds ``prior_scale`` to the R-factor objective. The statistical noise model is far
+    smaller than the systematic misfit, so ``prior_scale`` is expressed in R-factor units
+    (default 5e-3, about the typical model-vs-experiment floor) instead of chi^2 units.
+    ``fix_k1_perp_ratio`` holds ``k1_perp / k1`` fixed (like ``fix_k2_ratio`` does for ``k2 / k1``).
+    """
+
+    n_samples: int = 256
+    n_eval_samples: int = 1024
     resample_each_step: bool = False
     optimizer: str = "lbfgs"
     num_steps: int = 150
@@ -138,7 +148,7 @@ class InverseConfig:
     seed: int = 0
     eval_seed: int = 9999
     window: FFTWindowConfig = field(default_factory=FFTWindowConfig)
-    whitened_crn: bool = False
+    whitened_crn: bool = True
     qmc: bool = False
     kweights: tuple[float, ...] | None = None
     compute_uq: bool = False
@@ -147,12 +157,46 @@ class InverseConfig:
     enforce_k2_le_k1: bool = False
     allow_negative_k2: bool = False
     fix_k2_ratio: float | None = None
+    fix_k1_perp_ratio: float | None = None
     quantum: bool = False
     mass_amu: float = 63.546
     fit_anharmonic: bool = False
     fit_transverse: bool = False
     stability_weight: float = 100.0
     grad_chunk_size: int = 64
+    s02_prior: tuple[float, float] | None = None
+    g3_prior: tuple[float, float] | None = None
+    prior_scale: float = 5e-3
+
+    def __post_init__(self):
+        for name in ("s02_prior", "g3_prior"):
+            prior = getattr(self, name)
+            if prior is not None:
+                prior = (float(prior[0]), float(prior[1]))
+                if not prior[1] > 0:
+                    raise ValueError(f"{name} sigma must be positive, got {prior[1]}")
+                setattr(self, name, prior)
+        if self.allow_negative_k2 and self.enforce_k2_le_k1:
+            warnings.warn(
+                "enforce_k2_le_k1 has no effect together with allow_negative_k2: the signed "
+                f"k2/k1 ratio is already bounded to {_K2_SIGNED_RATIO_BOUNDS}",
+                UserWarning,
+                stacklevel=3,
+            )
+        if self.allow_negative_k2 and self.fit_transverse:
+            warnings.warn(
+                "allow_negative_k2 and fit_transverse both lift the central-spring MSRD ceiling; "
+                "together (k1, k2, k1_perp) are strongly degenerate. Prefer one of them.",
+                UserWarning,
+                stacklevel=3,
+            )
+        if self.qmc and self.n_samples < 256:
+            warnings.warn(
+                f"qmc with n_samples={self.n_samples} (< 256) is not effective in 3*n_atoms "
+                "dimensions and gave worse fits than pseudo-random banks; use n_samples >= 256.",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +419,13 @@ def _minimize(
     best_u, best_loss = np.asarray(u, dtype=np.float64), np.inf
     for i in range(cfg.num_steps):
         if cfg.resample_each_step:
-            eps = jax.random.normal(jax.random.fold_in(key, i), eps_bank.shape, dtype=dtype)
+            if cfg.whitened_crn or cfg.qmc:
+                eps = make_whitened_eps_bank(
+                    eps_bank.shape[0], eps_bank.shape[1], cfg.seed + 1 + i, dtype=dtype,
+                    qmc=cfg.qmc,
+                )
+            else:
+                eps = jax.random.normal(jax.random.fold_in(key, i), eps_bank.shape, dtype=dtype)
         else:
             eps = eps_bank
         u_next, state, loss = step(u, state, eps)
@@ -609,8 +659,12 @@ def compute_parameter_uncertainties(
     n_idp: float,
     sigma_r2: float,
     chi2: float | None = None,
+    prior_sigma: dict[str, float] | None = None,
 ) -> dict:
     """Gauss-Newton parameter uncertainties from the residual Jacobian.
+
+    ``prior_sigma`` maps parameter names to the sigma of a Gaussian prior; its precision
+    ``1 / sigma^2`` is added to the information matrix, so the reported errors are posterior errors.
 
     ``residual_fn(p_phys)`` returns the concatenated ``[Re, Im]`` R-space residual over the fit
     window. Its ``n_pts`` entries stand for ``n_idp`` independent points, so the information
@@ -634,10 +688,15 @@ def compute_parameter_uncertainties(
     sigma2 = max(0.5 * sigma_r2, rss / max(n_pts - n_par, 1), 1e-300)
 
     F = scale * (J.T @ J) / sigma2
+    for name, sg in (prior_sigma or {}).items():
+        if name in param_names:
+            i = list(param_names).index(name)
+            F[i, i] += 1.0 / float(sg) ** 2
     d = np.sqrt(np.clip(np.diag(F), 0.0, None))
     d = np.where(d > 0, d, 1.0)
     Fn = 0.5 * (F + F.T) / np.outer(d, d)
     evals, evecs = np.linalg.eigh(Fn)
+    cond_number = float(evals.max() / max(float(evals.min()), 1e-300))
     evals = np.maximum(evals, 1e-10 * max(float(evals.max()), 1.0))
     cov = (evecs / evals) @ evecs.T / np.outer(d, d)
     cov = 0.5 * (cov + cov.T)
@@ -659,6 +718,7 @@ def compute_parameter_uncertainties(
         "n_pts": int(n_pts),
         "sigma_r": math.sqrt(sigma_r2),
         "sigma2_eff": float(sigma2),
+        "cond_number": cond_number,
         "rss": rss,
         "chi2": ic["chi2"],
         "chi2_red": ic["chi2_red"],
@@ -677,8 +737,15 @@ def check_fit_diagnostics(
     rfactor_eval: float | None = None,
     at_bounds: list[str] | tuple[str, ...] = (),
     corr_threshold: float = 0.90,
+    cond_number: float | None = None,
+    window_rmax: float | None = None,
+    k2_free: bool = False,
 ) -> list[str]:
-    """Human-readable warnings for unphysical or poorly-determined fits."""
+    """Human-readable warnings for unphysical or poorly-determined fits.
+
+    ``cond_number`` is the condition number of the normalised information matrix;
+    ``window_rmax`` and ``k2_free`` flag a free ``k2`` on a first-shell-only window.
+    """
     msgs: list[str] = []
     p = {n: float(v) for n, v in zip(param_names, p_phys)}
     if msrds and 1 in msrds and 2 in msrds and msrds[1] >= msrds[2]:
@@ -692,8 +759,20 @@ def check_fit_diagnostics(
     ):
         msgs.append(
             f"possible CRN overfitting: rfactor_eval={rfactor_eval:.4g} > 1.5 x "
-            f"rfactor_opt={rfactor_opt:.4g}"
+            f"rfactor_opt={rfactor_opt:.4g} (increase n_samples or use whitened_crn)"
         )
+    if msrds and 1 in msrds and 2 in msrds and msrds[1] > 0 and msrds[2] > 2.0 * msrds[1]:
+        msgs.append(
+            f"sigma2_2 / sigma2_1 = {msrds[2] / msrds[1]:.2f} > 2: unusually soft 2nd shell "
+            "(typically k2 / k1_perp absorbing misfit on a short window)"
+        )
+    if k2_free and window_rmax is not None and window_rmax <= 3.2:
+        msgs.append(
+            f"k2 is free on a first-shell window (rmax={window_rmax:g} A): k1 and k2 are not "
+            "separately identifiable; prefer fix_k2_ratio from the extended-window fit"
+        )
+    if cond_number is not None and cond_number > 1e4:
+        msgs.append(f"ill-conditioned information matrix (cond = {cond_number:.1e})")
     if corr_matrix is not None:
         corr = np.asarray(corr_matrix)
         for i in range(len(param_names)):
@@ -734,11 +813,17 @@ def _uq_report(
     msrds,
     rfactor_opt,
     rfactor_eval,
+    prior_sigma: dict[str, float] | None = None,
+    window_rmax: float | None = None,
+    k2_free: bool = False,
 ) -> dict:
-    uq = compute_parameter_uncertainties(residual_fn, p_phys, names, n_idp, sigma2, chi2=chi2)
+    uq = compute_parameter_uncertainties(
+        residual_fn, p_phys, names, n_idp, sigma2, chi2=chi2, prior_sigma=prior_sigma
+    )
     uq["diagnostics"] = check_fit_diagnostics(
         names, p_phys, uq["corr_matrix"], msrds, rfactor_opt, rfactor_eval,
         at_bounds=_bound_hits(names, u, lo, hi),
+        cond_number=uq["cond_number"], window_rmax=window_rmax, k2_free=k2_free,
     )
     return uq
 
@@ -818,7 +903,8 @@ class _HarmonicParams:
     Free variables (in order): ``a/0.1, log k1``, then ``k2`` (``log k2``, ``log(k2/k1)`` under
     ``enforce_k2_le_k1``, signed ``(k2/k1)/0.2`` under ``allow_negative_k2``, or omitted when
     ``fix_k2_ratio`` is set), then optionally ``log s02, de0/2`` (nuisance), signed
-    ``(k1_perp/k1)/0.2`` (``fit_transverse``), ``anharmonic_g3`` and ``alpha_T / 1e-4``.
+    ``(k1_perp/k1)/0.2`` (``fit_transverse``; omitted when ``fix_k1_perp_ratio`` is set),
+    ``anharmonic_g3`` and ``alpha_T / 1e-4``.
     """
 
     def __init__(
@@ -838,6 +924,7 @@ class _HarmonicParams:
         self.enforce = cfg.enforce_k2_le_k1
         self.allow_negative_k2 = cfg.allow_negative_k2
         self.fix_k2_ratio = cfg.fix_k2_ratio
+        self.fix_k1_perp_ratio = cfg.fix_k1_perp_ratio
         names = ["a", "k1"]
         lo = [_A_BOUNDS[0] / A_SCALE, _LOGK1_BOUNDS[0]]
         hi = [_A_BOUNDS[1] / A_SCALE, _LOGK1_BOUNDS[1]]
@@ -861,7 +948,7 @@ class _HarmonicParams:
             lo += [_LOGS02_BOUNDS[0], _DE0_BOUNDS[0] / DE0_SCALE]
             hi += [_LOGS02_BOUNDS[1], _DE0_BOUNDS[1] / DE0_SCALE]
             u0 += [math.log(max(init_s02, 1e-6)), init_de0 / DE0_SCALE]
-        if cfg.fit_transverse:
+        if cfg.fit_transverse and self.fix_k1_perp_ratio is None:
             names.append("k1_perp")
             lo.append(_K1PERP_RATIO_BOUNDS[0] / K_RATIO_SCALE)
             hi.append(_K1PERP_RATIO_BOUNDS[1] / K_RATIO_SCALE)
@@ -883,6 +970,8 @@ class _HarmonicParams:
             "s02": float(init_s02), "de0": float(init_de0), "k1_perp": 0.0,
             "anharmonic_g3": 0.0, "alpha_T": float(init_alpha_T),
         }
+        self.fit_s02 = fit_nuisance
+        self.fit_g3 = cfg.fit_anharmonic
 
     def physical(self, u) -> dict:
         raw = {n: u[i] for i, n in enumerate(self.names)}
@@ -899,7 +988,9 @@ class _HarmonicParams:
             p["k2"] = jnp.exp(raw["k2"])
         if "s02" in raw:
             p["s02"], p["de0"] = jnp.exp(raw["s02"]), raw["de0"] * DE0_SCALE
-        if "k1_perp" in raw:
+        if self.fix_k1_perp_ratio is not None:
+            p["k1_perp"] = p["k1"] * self.fix_k1_perp_ratio
+        elif "k1_perp" in raw:
             p["k1_perp"] = p["k1"] * (raw["k1_perp"] * K_RATIO_SCALE)
         if "anharmonic_g3" in raw:
             p["anharmonic_g3"] = raw["anharmonic_g3"]
@@ -915,6 +1006,8 @@ class _HarmonicParams:
         p.update({n: pv[i] for i, n in enumerate(self.names)})
         if self.fix_k2_ratio is not None:
             p["k2"] = p["k1"] * self.fix_k2_ratio
+        if self.fix_k1_perp_ratio is not None:
+            p["k1_perp"] = p["k1"] * self.fix_k1_perp_ratio
         return p
 
     def stage1_freeze_indices(self) -> tuple[int, ...]:
@@ -945,8 +1038,34 @@ def _sample_harmonic(p: dict, a, T: float, eps, topology, quantum: bool, mass_am
     )
 
 
+def _prior_sigmas(cfg: InverseConfig, params: _HarmonicParams) -> dict[str, float]:
+    """Sigma of each active Gaussian prior, keyed by physical parameter name."""
+    out = {}
+    if cfg.s02_prior is not None and params.fit_s02:
+        out["s02"] = cfg.s02_prior[1]
+    if cfg.g3_prior is not None and params.fit_g3:
+        out["anharmonic_g3"] = cfg.g3_prior[1]
+    return out
+
+
+def _prior_penalty(p: dict, cfg: InverseConfig, params: _HarmonicParams):
+    """``prior_scale * sum_i ((x_i - mean_i) / sigma_i)^2`` over the active priors (else 0)."""
+    total = 0.0
+    if cfg.s02_prior is not None and params.fit_s02:
+        total = total + ((p["s02"] - cfg.s02_prior[0]) / cfg.s02_prior[1]) ** 2
+    if cfg.g3_prior is not None and params.fit_g3:
+        total = total + ((p["anharmonic_g3"] - cfg.g3_prior[0]) / cfg.g3_prior[1]) ** 2
+    return cfg.prior_scale * total
+
+
 def _stability_term(p: dict, topology: HarmonicFCCTopology, cfg: InverseConfig):
-    if not (cfg.fit_transverse or cfg.allow_negative_k2) or cfg.stability_weight <= 0.0:
+    signed = (
+        cfg.fit_transverse
+        or cfg.allow_negative_k2
+        or cfg.fix_k1_perp_ratio is not None
+        or (cfg.fix_k2_ratio is not None and cfg.fix_k2_ratio < 0.0)
+    )
+    if not signed or cfg.stability_weight <= 0.0:
         return 0.0
     H = build_hessian(topology, p["k1"], p["k2"], p["k1_perp"])
     return cfg.stability_weight * hessian_stability_penalty(H, min_eig=1e-2 * p["k1"])
@@ -973,8 +1092,11 @@ def optimize_harmonic(
     ``init_s02`` / ``init_de0`` are held fixed. ``cfg`` additionally selects whitened/QMC CRN banks,
     multi-k-weight R-factors, two-stage windows (freezing outer-shell springs in Stage 1),
     deterministic multi-start, ``k2 <= 0.60 k1`` (``enforce_k2_le_k1``), signed ``k2`` / ``k1_perp``
-    with a smooth dynamical-stability barrier, fixed ``k2 / k1`` (``fix_k2_ratio``), quantum
-    (Bose-Einstein) covariances, anharmonic ``g3`` and Gauss-Newton uncertainties (``res["uq"]``).
+    with a smooth dynamical-stability barrier, fixed ``k2 / k1`` and ``k1_perp / k1``
+    (``fix_k2_ratio`` / ``fix_k1_perp_ratio``), quantum (Bose-Einstein) covariances, anharmonic
+    ``g3``, optional Gaussian priors on ``S0^2`` / ``g3`` (``cfg.s02_prior`` / ``cfg.g3_prior``) and
+    Gauss-Newton uncertainties (``res["uq"]``). ``rfactor_opt`` is the pure R-factor on the
+    optimisation bank (without stability or prior terms), comparable to ``rfactor_eval``.
     """
     cfg = cfg or InverseConfig()
     w = cfg.window
@@ -990,14 +1112,27 @@ def optimize_harmonic(
         init_k1_perp, init_anharmonic_g3,
     )
 
-    def make_loss(rmin, rmax):
-        def loss_fn(u, eps):
+    def make_rfactor(rmin, rmax):
+        def rfactor_fn(u, eps):
             p = params.physical(u)
             pos = _sample_harmonic(p, p["a"], T, eps, topology, cfg.quantum, cfg.mass_amu)
             chi = k2chi_to_chi(
                 _forward_chunked(forward_fn, pos, z, mask, cfg.grad_chunk_size), k_grid
             )
-            return obj(chi, p["s02"], p["de0"], rmin, rmax) + _stability_term(p, topology, cfg)
+            return obj(chi, p["s02"], p["de0"], rmin, rmax)
+
+        return rfactor_fn
+
+    def make_loss(rmin, rmax):
+        rfactor_fn = make_rfactor(rmin, rmax)
+
+        def loss_fn(u, eps):
+            p = params.physical(u)
+            return (
+                rfactor_fn(u, eps)
+                + _stability_term(p, topology, cfg)
+                + _prior_penalty(p, cfg, params)
+            )
 
         return loss_fn
 
@@ -1015,7 +1150,7 @@ def optimize_harmonic(
     u = jnp.asarray(fit["u"], dtype=dtype)
     p = params.physical(u)
     a, k1, k2, s02, de0 = p["a"], p["k1"], p["k2"], p["s02"], p["de0"]
-    rfactor_opt = fit["rfactor_opt"]
+    rfactor_opt = float(jax.jit(make_rfactor(w.rmin, w.rmax))(u, eps_bank))
 
     eps_eval = _eval_bank(topology, cfg)
     pos_eval = _sample_harmonic(p, a, T, eps_eval, topology, cfg.quantum, cfg.mass_amu)
@@ -1036,25 +1171,43 @@ def optimize_harmonic(
         "msrds": msrds,
         "fitted_shell_stats": fitted_shell_stats,
         "rfactor_opt": rfactor_opt,
+        "objective_opt": fit["rfactor_opt"],
         "loss_history": fit["loss_history"],
         "optimizer": fit["optimizer"],
         **ev,
     }
     if cfg.fix_k2_ratio is not None:
         out["k2_fixed_ratio"] = float(cfg.fix_k2_ratio)
-    if cfg.fit_transverse:
+    if cfg.fix_k1_perp_ratio is not None:
+        out["k1_perp_fixed_ratio"] = float(cfg.fix_k1_perp_ratio)
+    if cfg.fit_transverse or cfg.fix_k1_perp_ratio is not None:
         out["k1_perp"] = float(p["k1_perp"])
     if cfg.fit_anharmonic:
         out["anharmonic_g3"] = float(p["anharmonic_g3"])
+    prior_sigma = _prior_sigmas(cfg, params)
+    if prior_sigma:
+        out["priors"] = {
+            "s02": cfg.s02_prior if "s02" in prior_sigma else None,
+            "anharmonic_g3": cfg.g3_prior if "anharmonic_g3" in prior_sigma else None,
+            "prior_scale": cfg.prior_scale,
+        }
     if cfg.n_starts > 1:
         out["start_rfactors"] = fit["start_rfactors"]
+    k2_free = params.fix_k2_ratio is None
+    out["diagnostics"] = check_fit_diagnostics(
+        params.names, params.vector(p), None, msrds, rfactor_opt, ev["rfactor_eval"],
+        at_bounds=_bound_hits(params.names, fit["u"], params.lo, params.hi),
+        window_rmax=w.rmax, k2_free=k2_free,
+    )
 
     if cfg.compute_uq:
         resid = obj.residual_fn()
 
+        # Jacobian and residual on the independent evaluation bank so ``rss`` and ``chi2`` (which
+        # derives from ``rfactor_eval``) refer to the same, out-of-sample ensemble.
         def residual(pv):
             q = params.from_vector(pv)
-            pos = _sample_harmonic(q, q["a"], T, eps_bank, topology, cfg.quantum, cfg.mass_amu)
+            pos = _sample_harmonic(q, q["a"], T, eps_eval, topology, cfg.quantum, cfg.mass_amu)
             chi = k2chi_to_chi(
                 _forward_chunked(forward_fn, pos, z, mask, cfg.grad_chunk_size), k_grid
             )
@@ -1066,7 +1219,26 @@ def optimize_harmonic(
         out["uq"] = _uq_report(
             residual, params.vector(p), params.names, n_idp, sigma2, chi2, fit["u"],
             params.lo, params.hi, msrds, rfactor_opt, ev["rfactor_eval"],
+            prior_sigma=prior_sigma, window_rmax=w.rmax, k2_free=k2_free,
         )
+
+        def msrd_pair(pv):
+            q = params.from_vector(pv)
+            m = compute_analytical_msrds(
+                topology, q["k1"], q["k2"], temperature_K=T, k1_perp=q["k1_perp"],
+                quantum=cfg.quantum, mass_amu=cfg.mass_amu,
+            )
+            return jnp.stack([jnp.asarray(m[1]), jnp.asarray(m[2])])
+
+        # Propagate the parameter covariance to the observables that EXAFS does constrain.
+        J_obs = _fd_jacobian(msrd_pair, params.vector(p))
+        var = np.einsum("ip,pq,iq->i", J_obs, np.asarray(out["uq"]["cov_matrix"]), J_obs)
+        se = np.sqrt(np.clip(var, 0.0, None))
+        out["uq"]["msrd_stderr"] = {1: float(se[0]), 2: float(se[1])}
+        out["uq"]["msrd_rel_stderr"] = {
+            1: float(se[0] / max(msrds[1], 1e-300)), 2: float(se[1] / max(msrds[2], 1e-300)),
+        }
+        out["diagnostics"] = out["uq"]["diagnostics"]
         out["n_idp"], out["bic"], out["aic"] = n_idp, out["uq"]["bic"], out["uq"]["aic"]
     return out
 
@@ -1098,7 +1270,8 @@ def optimize_temperature_series(
     ``a(T) = a0 (1 + alpha_T (T - t_ref))``; force constants, ``S0^2`` and ``dE0`` are shared, so
     the temperature dependence of the Debye-Waller factor breaks the ``k``-vs-``T`` degeneracy of
     a single spectrum. The loss is the mean R-factor over temperatures. ``alpha_T`` is optimised
-    as ``alpha_T / 1e-4``.
+    as ``alpha_T / 1e-4``. The ``quantum`` / ``mass_amu`` arguments (not ``cfg.quantum`` /
+    ``cfg.mass_amu``) select the covariance here, and ``cfg`` priors are not applied.
     """
     cfg = cfg or InverseConfig()
     w = cfg.window
@@ -1525,6 +1698,7 @@ def _case_a_single_source(
     init_k2: float,
     cfg: InverseConfig,
     split_mode: str = "random",
+    fit_nuisance: bool = False,
 ) -> dict:
     rows = test["source_id"] == sid
     if not rows.any():
@@ -1575,9 +1749,11 @@ def _case_a_single_source(
         )
     )
 
+    nuis = {"init_s02": 0.9, "init_de0": 1.0} if fit_nuisance else {}
     res = optimize_harmonic(
         fwd, chi_target, k_grid, topo,
-        init_a=init_a, init_k1=init_k1, init_k2=init_k2, fit_nuisance=False, cfg=cfg,
+        init_a=init_a, init_k1=init_k1, init_k2=init_k2, fit_nuisance=fit_nuisance, cfg=cfg,
+        **nuis,
     )
     res["ground_truth"] = ground_truth
     res["source_index"] = int(sid)
@@ -1607,8 +1783,12 @@ def run_test_case_a(
     sources=None,
     source_index: int | None = None,
     temperature_K: float | None = None,
+    fit_nuisance: bool = False,
 ) -> dict:
     """Recover (a, k1, k2) from the ensemble-averaged held-out MD spectrum and compare with MD.
+
+    ``fit_nuisance=True`` also fits ``S0^2`` and ``dE0`` (the FEFF target has exactly ``S0^2 = 1``,
+    ``dE0 = 0``, starting from 0.9 / 1 eV), mirroring the free nuisance parameters of case B.
 
     Each source is fitted against the mean spectrum of its own held-out rows, with absorber
     atoms for the MD ground truth inferred from ``site_to_atom`` (or the test-split ``site_id``s
@@ -1670,7 +1850,7 @@ def run_test_case_a(
         try:
             results[sid] = _case_a_single_source(
                 model, fwd, k_grid, topo, test, src, sid, init_a, init_k1, init_k2, cfg_s,
-                split_mode=split_mode,
+                split_mode=split_mode, fit_nuisance=fit_nuisance,
             )
         except ValueError as exc:
             if len(sids) == 1:
@@ -1679,6 +1859,34 @@ def run_test_case_a(
     if len(sids) == 1:
         return results[sids[0]]
     return {"per_source": results, "source_indices": list(results)}
+
+
+def _carry_over_springs(cfg: InverseConfig, ext: dict) -> dict:
+    """``InverseConfig`` overrides fixing ``k2 / k1`` (and ``k1_perp / k1``) to an extended-window fit.
+
+    Both are unidentifiable on the 1st-shell window. A negative ``k2 / k1`` is kept when
+    ``allow_negative_k2`` is set (otherwise clipped to 0.01), and ``k1_perp / k1`` is carried over
+    whenever it was fitted.
+    """
+    k1 = max(ext["k1"], 1e-6)
+    k2_lo = _K2_SIGNED_RATIO_BOUNDS[0] if cfg.allow_negative_k2 else 0.01
+    out = {"fix_k2_ratio": float(np.clip(ext["k2"] / k1, k2_lo, 0.50))}
+    if cfg.fit_transverse and cfg.fix_k1_perp_ratio is None and "k1_perp" in ext:
+        out["fix_k1_perp_ratio"] = float(np.clip(ext["k1_perp"] / k1, *_K1PERP_RATIO_BOUNDS))
+    return out
+
+
+def _warn_window_vs_data(w: FFTWindowConfig, k_data_max: float) -> None:
+    """Warn when the k-window taper reaches beyond the measured k range (zero-padded region)."""
+    k_hi = w.kmax + 0.5 * w.dk
+    if k_hi > k_data_max + 1e-9:
+        warnings.warn(
+            f"k-window reaches k={k_hi:g} (kmax + dk/2) but the data end at k={k_data_max:g}: "
+            "the tail is zero-padded and weighted most strongly at high k-weight; consider a "
+            "smaller kmax or dk",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def load_reference_fits(path: str | Path | None = None) -> dict:
@@ -1741,6 +1949,8 @@ def run_test_case_b(
     fwd = _model_forward(model)
     exp_path = Path(exp_path)
     k_grid = make_k_grid()
+    k_exp, _ = load_experimental_spectrum(exp_path)
+    _warn_window_vs_data(cfg.window, float(k_exp[-1]))
     _, chi_target = load_experimental_spectrum(exp_path, np.asarray(k_grid, dtype=np.float64))
     topo = build_fcc_harmonic_topology(
         n_cells=n_cells, r_cluster_ref=r_cluster, max_nodes=max_nodes
@@ -1758,8 +1968,7 @@ def run_test_case_b(
 
     def_overrides: dict = {"window": dataclasses.replace(cfg.window, rmin=1.0, rmax=3.0)}
     if fix_k2_on_default and cfg.fix_k2_ratio is None:
-        ext_ratio = out["extended"]["k2"] / max(out["extended"]["k1"], 1e-6)
-        def_overrides["fix_k2_ratio"] = float(np.clip(ext_ratio, 0.01, 0.50))
+        def_overrides.update(_carry_over_springs(cfg, out["extended"]))
     def_cfg = dataclasses.replace(cfg, **def_overrides)
     out["default"] = optimize_harmonic(
         fwd, chi_target, k_grid, topo,
@@ -1801,8 +2010,9 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--case", choices=["einstein", "a", "b", "all"], default="all")
     p.add_argument("--n-cells", type=int, default=3)
     p.add_argument("--optimizer", choices=["adam", "lbfgs"], default="lbfgs")
-    p.add_argument("--n-samples", type=int, default=64)
-    p.add_argument("--n-eval-samples", type=int, default=512)
+    p.add_argument("--n-samples", type=int, default=256, help="noise draws in the optimisation bank")
+    p.add_argument("--n-eval-samples", type=int, default=1024,
+                   help="independent draws for the reported rfactor_eval")
     p.add_argument("--steps", type=int, default=150)
     p.add_argument("--lr", type=float, default=2e-2)
     p.add_argument("--resample-each-step", action="store_true")
@@ -1815,7 +2025,8 @@ def main(argv: list[str] | None = None) -> dict:
                    help="dataset YAML (top-level 'datasets' list); required for case a / all")
     p.add_argument("--temperature-K", type=float, default=None)
     p.add_argument("--quantum", action="store_true", help="Bose-Einstein (zero-point) covariance")
-    p.add_argument("--whitened-crn", action="store_true", help="antithetic whitened CRN banks")
+    p.add_argument("--whitened-crn", action=argparse.BooleanOptionalAction, default=True,
+                   help="antithetic whitened CRN banks (default on; requires an even n-samples)")
     p.add_argument("--qmc", action="store_true", help="scrambled Sobol/LHS whitened CRN banks")
     p.add_argument("--multi-kweight", action="store_true", help="average R-factor over k-weights 1, 2, 3")
     p.add_argument("--two-stage", action="store_true", help="fit 1st-shell window before the full window")
@@ -1829,6 +2040,15 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--compute-uq", action="store_true", help="Gauss-Newton uncertainties and diagnostics")
     p.add_argument("--fit-anharmonic", action="store_true")
     p.add_argument("--fit-transverse", action="store_true")
+    p.add_argument("--s02-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
+                   help="Gaussian prior on S0^2 when it is fitted (cases a with "
+                        "--case-a-fit-nuisance, and b)")
+    p.add_argument("--g3-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
+                   help="Gaussian prior on the anharmonic g3 [1/A] (with --fit-anharmonic)")
+    p.add_argument("--prior-scale", type=float, default=5e-3,
+                   help="R-factor cost of a 1-sigma deviation from a prior mean")
+    p.add_argument("--case-a-fit-nuisance", action="store_true",
+                   help="also fit S0^2 and dE0 in case A (truth: S0^2=1, dE0=0)")
     p.add_argument("--x64", action="store_true", help="enable float64")
     p.add_argument("--output-json", default=None)
     args = p.parse_args(argv)
@@ -1861,6 +2081,9 @@ def main(argv: list[str] | None = None) -> dict:
             quantum=args.quantum,
             fit_anharmonic=args.fit_anharmonic,
             fit_transverse=args.fit_transverse,
+            s02_prior=None if args.s02_prior is None else tuple(args.s02_prior),
+            g3_prior=None if args.g3_prior is None else tuple(args.g3_prior),
+            prior_scale=args.prior_scale,
             **extra,
         )
 
@@ -1871,7 +2094,7 @@ def main(argv: list[str] | None = None) -> dict:
         sources = load_sources_from_yaml(args.sources_yaml)
         results["case_a"] = run_test_case_a(
             args.checkpoint, args.n_cells, cfg=mk_cfg(4.8), sources=sources,
-            temperature_K=args.temperature_K,
+            temperature_K=args.temperature_K, fit_nuisance=args.case_a_fit_nuisance,
         )
     if args.case in ("b", "all"):
         results["case_b"] = run_test_case_b(
