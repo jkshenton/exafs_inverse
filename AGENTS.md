@@ -19,6 +19,7 @@ End-to-end pipeline in `exafs_inverse/`:
 - `ensemble.py` — differentiable thermal cluster samplers (Einstein, FCC harmonic, general crystal, quantum covariance, reweighting) and `ensemble_predict_k2chi`.
 - `train.py` — Optax AdamW training loop, evaluation metrics, CLI.
 - `inverse.py` — autodiff parameter inversion (L-BFGS / Adam), UQ, diagnostics, CLI.
+- `skills/exafs-inverse/scripts/phonon_prior.py` — standalone janus-core (MLIP) phonon calc projected onto the spring model (`k1`, `k2`, `k1_perp`, `k2_perp`); feeds `inverse --k1-prior/--k2-prior` or `--fix-k2-ratio/--fix-k1-perp-ratio`. Needs `janus-core`, not JAX, so run it from a separate venv.
 
 **Lazy exports**: `exafs_inverse/__init__.py` loads `train` and `inverse` symbols lazily via `_LAZY_ATTRS`. Register new public exports from those modules in both `_LAZY_ATTRS` and `__all__`.
 
@@ -30,6 +31,7 @@ End-to-end pipeline in `exafs_inverse/`:
 - **HDF5 mapping & splits**: Supply `frame_slice` and `site_to_atom` via dataset YAML (`results.h5` leaves its `frames` group empty; a wrong mapping silently trains on mismatched pairs). Preserve exact source ordering when reproducing frame splits from checkpoint metadata.
 - **Checkpoints**: `.eqx` stores parameter leaves only; the `.json` sidecar holds `GNNConfig` and metadata. Trust the sidecar `config` over current code defaults when inspecting or loading checkpoints.
 - **Custom VJPs (`ensemble.py`)**: `symmetric_pinv_sqrt` and `symmetric_pinv_quantum_sqrt` use Daleckii–Krein custom VJPs for degenerate crystal eigenvalues. Pass `temperature_K` and `tol` as concrete Python floats (nondiff); `jax.jacfwd` cannot trace custom VJPs (UQ falls back to finite differences).
+- **Priors**: `--s02/g3/k1/k2-prior MEAN SIGMA` add `prior_scale · z²` (R-factor units; default 5e-3, larger than a good first-shell R-factor) to the objective, and the UQ information matrix weights them the same way. Read `uq["priors"]` / the `prior-dominated` diagnostic before quoting a prior-constrained parameter; `k2_prior` is inactive where `k2/k1` is fixed.
 - **Inverse CRN**: Optimize against a fixed noise bank (CRN) and report out-of-sample `rfactor_eval` from an independent draw bank (`rfactor_opt` is optimistically biased).
 
 ## Reference Pointers

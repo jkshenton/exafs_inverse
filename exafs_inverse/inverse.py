@@ -631,12 +631,17 @@ def _noise_sigma2(chi_target, k_grid, w: FFTWindowConfig, objective: _Objective)
     return max(sigma_r**2, 1e-4 * mean_t2, 1e-30)
 
 
-def _chi2_from_rfactor(rfactor: float, n_idp: float, sigma2: float, objective: _Objective) -> float:
-    """chi^2 = n_idp * R / noise_rel2, ``noise_rel2 = sigma_r^2 / mean in-window |chi(R)|^2``."""
+def _signal_power(objective: _Objective) -> float:
+    """Mean in-window ``|chi(R)|^2`` of the target (the R-factor's normalisation per point)."""
     w = objective.w
     r = np.asarray(objective.r_grid)
     sel = (r >= w.rmin) & (r <= w.rmax)
-    mean_t2 = float(np.mean(np.abs(np.asarray(objective.chir_target)[sel]) ** 2)) if sel.any() else 1.0
+    return float(np.mean(np.abs(np.asarray(objective.chir_target)[sel]) ** 2)) if sel.any() else 1.0
+
+
+def _chi2_from_rfactor(rfactor: float, n_idp: float, sigma2: float, objective: _Objective) -> float:
+    """chi^2 = n_idp * R / noise_rel2, ``noise_rel2 = sigma_r^2 / mean in-window |chi(R)|^2``."""
+    mean_t2 = _signal_power(objective)
     noise_rel2 = max(sigma2 / max(mean_t2, 1e-300), 1e-4)
     return float(n_idp) * float(rfactor) / noise_rel2
 
@@ -664,11 +669,20 @@ def compute_parameter_uncertainties(
     sigma_r2: float,
     chi2: float | None = None,
     prior_sigma: dict[str, float] | None = None,
+    prior_mean: dict[str, float] | None = None,
+    prior_scale: float | None = None,
+    signal_power: float | None = None,
 ) -> dict:
     """Gauss-Newton parameter uncertainties from the residual Jacobian.
 
-    ``prior_sigma`` maps parameter names to the sigma of a Gaussian prior; its precision
-    ``1 / sigma^2`` is added to the information matrix, so the reported errors are posterior errors.
+    ``prior_sigma`` maps parameter names to the sigma of a Gaussian prior; its precision is added to
+    the information matrix, so the reported errors are posterior errors. The optimiser charges
+    ``prior_scale * z^2`` in R-factor units, which is ``n_idp * signal_power / (2 sigma2) *
+    prior_scale * z^2`` in the chi^2 units of the information matrix; passing ``prior_scale`` and
+    ``signal_power`` (mean in-window ``|chi(R)|^2`` of the target) weights the prior the same way, so
+    the posterior errors match the fit that was actually run. Without them the precision is
+    ``1 / sigma^2`` (a unit-chi^2 prior). ``prior_mean`` adds ``priors`` (z-score and shrinkage per
+    parameter; shrinkage near 1 means the data did not narrow the prior) to the result.
 
     ``residual_fn(p_phys)`` returns the concatenated ``[Re, Im]`` R-space residual over the fit
     window. Its ``n_pts`` entries stand for ``n_idp`` independent points, so the information
@@ -692,10 +706,13 @@ def compute_parameter_uncertainties(
     sigma2 = max(0.5 * sigma_r2, rss / max(n_pts - n_par, 1), 1e-300)
 
     F = scale * (J.T @ J) / sigma2
+    prior_weight = 1.0
+    if prior_scale is not None and signal_power is not None:
+        prior_weight = float(prior_scale) * float(n_idp) * float(signal_power) / (2.0 * sigma2)
     for name, sg in (prior_sigma or {}).items():
         if name in param_names:
             i = list(param_names).index(name)
-            F[i, i] += 1.0 / float(sg) ** 2
+            F[i, i] += prior_weight / float(sg) ** 2
     d = np.sqrt(np.clip(np.diag(F), 0.0, None))
     d = np.where(d > 0, d, 1.0)
     Fn = 0.5 * (F + F.T) / np.outer(d, d)
@@ -711,7 +728,25 @@ def compute_parameter_uncertainties(
     if chi2 is None:
         chi2 = scale * rss / (0.5 * sigma_r2)
     ic = information_criteria(chi2, n_par, n_idp)
+    prior_report = {}
+    for name, sg in (prior_sigma or {}).items():
+        if name not in param_names:
+            continue
+        i = list(param_names).index(name)
+        entry = {
+            "sigma": float(sg),
+            "effective_sigma": float(sg) / math.sqrt(prior_weight),
+            "posterior_stderr": float(stderr[i]),
+            "shrinkage": float(cov[i, i] * prior_weight / float(sg) ** 2),
+        }
+        mean = (prior_mean or {}).get(name)
+        if mean is not None:
+            entry["mean"] = float(mean)
+            entry["z"] = float((float(p[i]) - float(mean)) / entry["effective_sigma"])
+        prior_report[name] = entry
     return {
+        "priors": prior_report,
+        "prior_weight": float(prior_weight),
         "param_names": list(param_names),
         "params": [float(v) for v in np.asarray(p)],
         "param_stderr": stderr,
@@ -744,11 +779,15 @@ def check_fit_diagnostics(
     cond_number: float | None = None,
     window_rmax: float | None = None,
     k2_free: bool = False,
+    prior_report: dict | None = None,
+    shrinkage_threshold: float = 0.8,
 ) -> list[str]:
     """Human-readable warnings for unphysical or poorly-determined fits.
 
     ``cond_number`` is the condition number of the normalised information matrix;
-    ``window_rmax`` and ``k2_free`` flag a free ``k2`` on a first-shell-only window.
+    ``window_rmax`` and ``k2_free`` flag a free ``k2`` on a first-shell-only window;
+    ``prior_report`` (``uq["priors"]``) flags parameters whose posterior is barely narrower than
+    the prior (``shrinkage > shrinkage_threshold``): the value is the prior, not a measurement.
     """
     msgs: list[str] = []
     p = {n: float(v) for n, v in zip(param_names, p_phys)}
@@ -786,6 +825,13 @@ def check_fit_diagnostics(
                         f"high parameter correlation: corr({param_names[i]}, {param_names[j]}) "
                         f"= {corr[i, j]:+.3f}"
                     )
+    for name, rep in (prior_report or {}).items():
+        if rep["shrinkage"] > shrinkage_threshold:
+            msgs.append(
+                f"{name} is prior-dominated: posterior stderr {rep['posterior_stderr']:.3g} is "
+                f"{rep['shrinkage']:.0%} (variance) of the effective prior sigma "
+                f"{rep['effective_sigma']:.3g}; the data does not constrain it"
+            )
     for name in at_bounds:
         msgs.append(f"parameter {name} is at its optimisation bound")
     if "s02" in p and not 0.6 <= p["s02"] <= 1.1:
@@ -820,14 +866,19 @@ def _uq_report(
     prior_sigma: dict[str, float] | None = None,
     window_rmax: float | None = None,
     k2_free: bool = False,
+    prior_mean: dict[str, float] | None = None,
+    prior_scale: float | None = None,
+    signal_power: float | None = None,
 ) -> dict:
     uq = compute_parameter_uncertainties(
-        residual_fn, p_phys, names, n_idp, sigma2, chi2=chi2, prior_sigma=prior_sigma
+        residual_fn, p_phys, names, n_idp, sigma2, chi2=chi2, prior_sigma=prior_sigma,
+        prior_mean=prior_mean, prior_scale=prior_scale, signal_power=signal_power,
     )
     uq["diagnostics"] = check_fit_diagnostics(
         names, p_phys, uq["corr_matrix"], msrds, rfactor_opt, rfactor_eval,
         at_bounds=_bound_hits(names, u, lo, hi),
         cond_number=uq["cond_number"], window_rmax=window_rmax, k2_free=k2_free,
+        prior_report=uq["priors"],
     )
     return uq
 
@@ -1230,6 +1281,8 @@ def optimize_harmonic(
             residual, params.vector(p), params.names, n_idp, sigma2, chi2, fit["u"],
             params.lo, params.hi, msrds, rfactor_opt, ev["rfactor_eval"],
             prior_sigma=prior_sigma, window_rmax=w.rmax, k2_free=k2_free,
+            prior_mean={n: m for n, (m, _) in _active_priors(cfg, params).items()},
+            prior_scale=cfg.prior_scale, signal_power=_signal_power(obj),
         )
 
         def msrd_pair(pv):
@@ -2047,6 +2100,15 @@ def main(argv: list[str] | None = None) -> dict:
                    help="allow dynamically-stable signed k2 / k1 in [-0.22, 0.60]")
     p.add_argument("--free-k2-on-default", action="store_true",
                    help="keep k2 free on Case B's 1st-shell [1, 3] A window (unidentifiable)")
+    p.add_argument("--fix-k2-ratio", type=float, default=None,
+                   help="hold k2 / k1 fixed on every window (e.g. the MLIP phonon ratio); "
+                        "overrides the case-b carry-over from the extended window")
+    p.add_argument("--fix-k1-perp-ratio", type=float, default=None,
+                   help="hold k1_perp / k1 fixed (signed; e.g. the MLIP phonon ratio)")
+    p.add_argument("--kmin", type=float, default=None, help="FFT window start [1/A] (default 3)")
+    p.add_argument("--kmax", type=float, default=None,
+                   help="FFT window end [1/A] (default 18; the taper reaches kmax + dk / 2)")
+    p.add_argument("--dk", type=float, default=None, help="FFT window taper width [1/A] (default 4)")
     p.add_argument("--compute-uq", action="store_true", help="Gauss-Newton uncertainties and diagnostics")
     p.add_argument("--fit-anharmonic", action="store_true")
     p.add_argument("--fit-transverse", action="store_true")
@@ -2059,7 +2121,8 @@ def main(argv: list[str] | None = None) -> dict:
                    help="Gaussian prior on the 1st-shell force constant k1 [eV/A^2], e.g. from "
                         "skills/exafs-inverse/scripts/phonon_prior.py")
     p.add_argument("--k2-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
-                   help="Gaussian prior on the 2nd-shell force constant k2 [eV/A^2] (when k2 is free)")
+                   help="Gaussian prior on the 2nd-shell force constant k2 [eV/A^2]; inactive where k2 / k1 is "
+                        "fixed (--fix-k2-ratio, or case b's default window without --free-k2-on-default)")
     p.add_argument("--prior-scale", type=float, default=5e-3,
                    help="R-factor cost of a 1-sigma deviation from a prior mean")
     p.add_argument("--case-a-fit-nuisance", action="store_true",
@@ -2077,6 +2140,7 @@ def main(argv: list[str] | None = None) -> dict:
 
     def mk_cfg(rmax: float) -> InverseConfig:
         extra = {} if args.temperature_K is None else {"temperature_K": args.temperature_K}
+        win = {k: v for k, v in (("kmin", args.kmin), ("kmax", args.kmax), ("dk", args.dk)) if v is not None}
         return InverseConfig(
             n_samples=args.n_samples,
             n_eval_samples=args.n_eval_samples,
@@ -2084,7 +2148,7 @@ def main(argv: list[str] | None = None) -> dict:
             optimizer=args.optimizer,
             num_steps=args.steps,
             lr=args.lr,
-            window=FFTWindowConfig(rmax=rmax),
+            window=FFTWindowConfig(rmax=rmax, **win),
             whitened_crn=args.whitened_crn,
             qmc=args.qmc,
             kweights=(1.0, 2.0, 3.0) if args.multi_kweight else None,
@@ -2093,6 +2157,8 @@ def main(argv: list[str] | None = None) -> dict:
             n_starts=args.n_starts,
             enforce_k2_le_k1=args.enforce_k2_le_k1,
             allow_negative_k2=args.allow_negative_k2,
+            fix_k2_ratio=args.fix_k2_ratio,
+            fix_k1_perp_ratio=args.fix_k1_perp_ratio,
             quantum=args.quantum,
             fit_anharmonic=args.fit_anharmonic,
             fit_transverse=args.fit_transverse,

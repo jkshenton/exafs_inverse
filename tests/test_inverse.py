@@ -639,9 +639,14 @@ def test_k1_prior_pulls_fit(k_grid, harmonic_topo):
     fit_kw = dict(init_a=3.66, init_k1=3.0, init_k2=0.5, fit_nuisance=False, init_s02=1.0)
     free = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=cfg0, **fit_kw)
     target_k1 = 0.5 * free["k1"]
-    prior_cfg = InverseConfig(k1_prior=(target_k1, 0.05 * target_k1), prior_scale=0.05, **kw)
+    prior_cfg = InverseConfig(
+        k1_prior=(target_k1, 0.05 * target_k1), prior_scale=0.05, compute_uq=True, **kw
+    )
     pulled = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=prior_cfg, **fit_kw)
     assert pulled["k1"] < free["k1"]
+    rep = pulled["uq"]["priors"]["k1"]
+    assert rep["mean"] == pytest.approx(target_k1) and 0.0 < rep["shrinkage"] <= 1.0
+    assert pulled["uq"]["prior_weight"] > 0.0
     assert pulled["priors"]["k1"] == prior_cfg.k1_prior and pulled["priors"]["k2"] is None
     assert "priors" not in free
 
@@ -686,6 +691,66 @@ def test_uq_prior_sigma_tightens_collinear_parameter():
     )
     assert pri["param_stderr"][1] < base["param_stderr"][1]
     assert base["cond_number"] > 1e3 and np.isfinite(pri["cond_number"])
+
+
+def test_uq_prior_weight_matches_optimiser_and_reports_shrinkage():
+    from exafs_inverse.inverse import check_fit_diagnostics, compute_parameter_uncertainties
+
+    x = jnp.linspace(0.0, 1.0, 40)
+
+    def resid(p):
+        return p[0] * x + p[1] * x**2 - 1.0
+
+    p0 = np.array([0.5, 0.5])
+    kw = dict(prior_sigma={"b": 0.1}, prior_mean={"b": 0.45})
+    unit = compute_parameter_uncertainties(resid, p0, ["a", "b"], 20.0, 1e-2, **kw)
+    assert unit["prior_weight"] == 1.0
+    scaled = compute_parameter_uncertainties(
+        resid, p0, ["a", "b"], 20.0, 1e-2, prior_scale=5e-3, signal_power=1.0, **kw
+    )
+    sigma2 = scaled["sigma2_eff"]
+    assert scaled["prior_weight"] == pytest.approx(5e-3 * 20.0 * 1.0 / (2.0 * sigma2))
+    rep = scaled["priors"]["b"]
+    assert rep["effective_sigma"] == pytest.approx(0.1 / np.sqrt(scaled["prior_weight"]))
+    assert rep["z"] == pytest.approx((0.5 - 0.45) / rep["effective_sigma"])
+    assert 0.0 < rep["shrinkage"] <= 1.0
+    stiff = compute_parameter_uncertainties(
+        resid, p0, ["a", "b"], 20.0, 1e-2, prior_scale=5.0, signal_power=1.0, **kw
+    )
+    assert stiff["priors"]["b"]["shrinkage"] > rep["shrinkage"]  # stronger prior: data learns less
+    assert stiff["param_stderr"][1] < scaled["param_stderr"][1]
+
+    flagged = check_fit_diagnostics(["a", "b"], p0, prior_report={"b": {**rep, "shrinkage": 0.95}})
+    assert any("b is prior-dominated" in m for m in flagged)
+    assert not any("prior-dominated" in m for m in check_fit_diagnostics(
+        ["a", "b"], p0, prior_report={"b": {**rep, "shrinkage": 0.3}}
+    ))
+
+
+def test_cli_forwards_fixed_ratios_and_window(monkeypatch):
+    from exafs_inverse import inverse
+
+    seen = {}
+
+    def fake_case_b(checkpoint, exp_path, n_cells, cfg, **kw):
+        seen["cfg"] = cfg
+        return {"default": {}}
+
+    monkeypatch.setattr(inverse, "run_test_case_b", fake_case_b)
+    inverse.main([
+        "--checkpoint", "x.eqx", "--case", "b", "--exp-path", "y.dat",
+        "--fix-k2-ratio", "0.045", "--fix-k1-perp-ratio", "-0.04",
+        "--kmin", "3.5", "--kmax", "17", "--dk", "3",
+        "--k1-prior", "1.8", "0.36", "--k2-prior", "0.08", "0.016", "--prior-scale", "0.001",
+    ])
+    cfg = seen["cfg"]
+    assert (cfg.fix_k2_ratio, cfg.fix_k1_perp_ratio) == (0.045, -0.04)
+    assert (cfg.window.kmin, cfg.window.kmax, cfg.window.dk) == (3.5, 17.0, 3.0)
+    assert cfg.k1_prior == (1.8, 0.36) and cfg.k2_prior == (0.08, 0.016) and cfg.prior_scale == 0.001
+    assert cfg.window.rmax == 3.0
+
+    inverse.main(["--checkpoint", "x.eqx", "--case", "b", "--exp-path", "y.dat"])
+    assert seen["cfg"].fix_k2_ratio is None and seen["cfg"].window.kmax == 18.0
 
 
 def test_fit_diagnostics_new_warnings():
