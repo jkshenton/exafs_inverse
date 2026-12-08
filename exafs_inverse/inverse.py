@@ -130,8 +130,10 @@ class FFTWindowConfig:
 class InverseConfig:
     """Settings shared by all inverse fits.
 
-    ``s02_prior`` / ``g3_prior`` are optional Gaussian priors ``(mean, sigma)`` on ``S0^2`` (only
-    when it is fitted) and the anharmonic ``g3`` (only under ``fit_anharmonic``). A deviation of
+    ``s02_prior`` / ``g3_prior`` / ``k1_prior`` / ``k2_prior`` are optional Gaussian priors
+    ``(mean, sigma)`` on ``S0^2`` (only when it is fitted), the anharmonic ``g3`` (only under
+    ``fit_anharmonic``) and the force constants ``k1`` and ``k2`` in eV/A^2 (``k2`` only when it is
+    free, i.e. without ``fix_k2_ratio``; e.g. from ``scripts/phonon_prior.py``). A deviation of
     one sigma adds ``prior_scale`` to the R-factor objective. The statistical noise model is far
     smaller than the systematic misfit, so ``prior_scale`` is expressed in R-factor units
     (default 5e-3, about the typical model-vs-experiment floor) instead of chi^2 units.
@@ -166,10 +168,12 @@ class InverseConfig:
     grad_chunk_size: int = 64
     s02_prior: tuple[float, float] | None = None
     g3_prior: tuple[float, float] | None = None
+    k1_prior: tuple[float, float] | None = None
+    k2_prior: tuple[float, float] | None = None
     prior_scale: float = 5e-3
 
     def __post_init__(self):
-        for name in ("s02_prior", "g3_prior"):
+        for name in ("s02_prior", "g3_prior", "k1_prior", "k2_prior"):
             prior = getattr(self, name)
             if prior is not None:
                 prior = (float(prior[0]), float(prior[1]))
@@ -1038,23 +1042,27 @@ def _sample_harmonic(p: dict, a, T: float, eps, topology, quantum: bool, mass_am
     )
 
 
+def _active_priors(cfg: InverseConfig, params: _HarmonicParams) -> dict[str, tuple[float, float]]:
+    """``(mean, sigma)`` of each Gaussian prior on a parameter that is actually fitted."""
+    candidates = (
+        ("s02", cfg.s02_prior, params.fit_s02),
+        ("anharmonic_g3", cfg.g3_prior, params.fit_g3),
+        ("k1", cfg.k1_prior, True),
+        ("k2", cfg.k2_prior, params.fix_k2_ratio is None),
+    )
+    return {name: prior for name, prior, active in candidates if prior is not None and active}
+
+
 def _prior_sigmas(cfg: InverseConfig, params: _HarmonicParams) -> dict[str, float]:
     """Sigma of each active Gaussian prior, keyed by physical parameter name."""
-    out = {}
-    if cfg.s02_prior is not None and params.fit_s02:
-        out["s02"] = cfg.s02_prior[1]
-    if cfg.g3_prior is not None and params.fit_g3:
-        out["anharmonic_g3"] = cfg.g3_prior[1]
-    return out
+    return {name: sg for name, (_, sg) in _active_priors(cfg, params).items()}
 
 
 def _prior_penalty(p: dict, cfg: InverseConfig, params: _HarmonicParams):
     """``prior_scale * sum_i ((x_i - mean_i) / sigma_i)^2`` over the active priors (else 0)."""
     total = 0.0
-    if cfg.s02_prior is not None and params.fit_s02:
-        total = total + ((p["s02"] - cfg.s02_prior[0]) / cfg.s02_prior[1]) ** 2
-    if cfg.g3_prior is not None and params.fit_g3:
-        total = total + ((p["anharmonic_g3"] - cfg.g3_prior[0]) / cfg.g3_prior[1]) ** 2
+    for name, (mean, sg) in _active_priors(cfg, params).items():
+        total = total + ((p[name] - mean) / sg) ** 2
     return cfg.prior_scale * total
 
 
@@ -1094,7 +1102,7 @@ def optimize_harmonic(
     deterministic multi-start, ``k2 <= 0.60 k1`` (``enforce_k2_le_k1``), signed ``k2`` / ``k1_perp``
     with a smooth dynamical-stability barrier, fixed ``k2 / k1`` and ``k1_perp / k1``
     (``fix_k2_ratio`` / ``fix_k1_perp_ratio``), quantum (Bose-Einstein) covariances, anharmonic
-    ``g3``, optional Gaussian priors on ``S0^2`` / ``g3`` (``cfg.s02_prior`` / ``cfg.g3_prior``) and
+    ``g3``, optional Gaussian priors on ``S0^2`` / ``g3`` / ``k1`` / ``k2`` (``cfg.s02_prior`` etc.) and
     Gauss-Newton uncertainties (``res["uq"]``). ``rfactor_opt`` is the pure R-factor on the
     optimisation bank (without stability or prior terms), comparable to ``rfactor_eval``.
     """
@@ -1189,6 +1197,8 @@ def optimize_harmonic(
         out["priors"] = {
             "s02": cfg.s02_prior if "s02" in prior_sigma else None,
             "anharmonic_g3": cfg.g3_prior if "anharmonic_g3" in prior_sigma else None,
+            "k1": cfg.k1_prior if "k1" in prior_sigma else None,
+            "k2": cfg.k2_prior if "k2" in prior_sigma else None,
             "prior_scale": cfg.prior_scale,
         }
     if cfg.n_starts > 1:
@@ -2045,6 +2055,11 @@ def main(argv: list[str] | None = None) -> dict:
                         "--case-a-fit-nuisance, and b)")
     p.add_argument("--g3-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
                    help="Gaussian prior on the anharmonic g3 [1/A] (with --fit-anharmonic)")
+    p.add_argument("--k1-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
+                   help="Gaussian prior on the 1st-shell force constant k1 [eV/A^2], e.g. from "
+                        "skills/exafs-inverse/scripts/phonon_prior.py")
+    p.add_argument("--k2-prior", type=float, nargs=2, metavar=("MEAN", "SIGMA"), default=None,
+                   help="Gaussian prior on the 2nd-shell force constant k2 [eV/A^2] (when k2 is free)")
     p.add_argument("--prior-scale", type=float, default=5e-3,
                    help="R-factor cost of a 1-sigma deviation from a prior mean")
     p.add_argument("--case-a-fit-nuisance", action="store_true",
@@ -2083,6 +2098,8 @@ def main(argv: list[str] | None = None) -> dict:
             fit_transverse=args.fit_transverse,
             s02_prior=None if args.s02_prior is None else tuple(args.s02_prior),
             g3_prior=None if args.g3_prior is None else tuple(args.g3_prior),
+            k1_prior=None if args.k1_prior is None else tuple(args.k1_prior),
+            k2_prior=None if args.k2_prior is None else tuple(args.k2_prior),
             prior_scale=args.prior_scale,
             **extra,
         )

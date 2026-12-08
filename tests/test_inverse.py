@@ -610,6 +610,42 @@ def test_prior_penalty_only_for_fitted_parameters():
     assert float(_prior_penalty(p, plain, free)) == 0.0
 
 
+def test_force_constant_priors_follow_free_parameters():
+    from exafs_inverse.inverse import _HarmonicParams, _prior_penalty, _prior_sigmas
+
+    cfg = InverseConfig(k1_prior=(1.8, 0.4), k2_prior=[0.08, 0.04], prior_scale=0.01)
+    assert cfg.k1_prior == (1.8, 0.4) and cfg.k2_prior == (0.08, 0.04)
+    p = {"k1": 2.2, "k2": 0.0}
+    free = _HarmonicParams(cfg, 3.6, 2.0, 0.3, False, 0.9, 0.0)
+    expected = 0.01 * (((2.2 - 1.8) / 0.4) ** 2 + ((0.0 - 0.08) / 0.04) ** 2)
+    assert float(_prior_penalty(p, cfg, free)) == pytest.approx(expected)
+    assert _prior_sigmas(cfg, free) == {"k1": 0.4, "k2": 0.04}
+
+    ratio = InverseConfig(k1_prior=(1.8, 0.4), k2_prior=(0.08, 0.04), prior_scale=0.01, fix_k2_ratio=0.1)
+    fixed = _HarmonicParams(ratio, 3.6, 2.0, 0.3, False, 0.9, 0.0)  # k2 tied to k1
+    assert _prior_sigmas(ratio, fixed) == {"k1": 0.4}
+    with pytest.raises(ValueError, match="sigma must be positive"):
+        InverseConfig(k1_prior=(1.8, 0.0))
+
+
+def test_k1_prior_pulls_fit(k_grid, harmonic_topo):
+    fwd = _make_forward(k_grid)
+    kw = dict(
+        n_samples=32, n_eval_samples=128, optimizer="lbfgs", num_steps=80,
+        window=FFTWindowConfig(rmax=4.8),
+    )
+    cfg0 = InverseConfig(**kw)
+    chi_target = _harmonic_target(fwd, harmonic_topo, k_grid, cfg0, 1.0, 1.0)
+    fit_kw = dict(init_a=3.66, init_k1=3.0, init_k2=0.5, fit_nuisance=False, init_s02=1.0)
+    free = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=cfg0, **fit_kw)
+    target_k1 = 0.5 * free["k1"]
+    prior_cfg = InverseConfig(k1_prior=(target_k1, 0.05 * target_k1), prior_scale=0.05, **kw)
+    pulled = optimize_harmonic(fwd, chi_target, k_grid, harmonic_topo, cfg=prior_cfg, **fit_kw)
+    assert pulled["k1"] < free["k1"]
+    assert pulled["priors"]["k1"] == prior_cfg.k1_prior and pulled["priors"]["k2"] is None
+    assert "priors" not in free
+
+
 def test_s02_prior_pulls_fit_and_rfactor_opt_excludes_penalty(k_grid, harmonic_topo):
     fwd = _make_forward(k_grid)
     kw = dict(
